@@ -21,7 +21,7 @@
  *  https://developers.stellar.org/docs/learn/encyclopedia/security/signatures-multisig
  */
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { Transaction } from "@stellar/stellar-sdk";
 import clsx from "clsx";
 import {
@@ -37,6 +37,8 @@ import {
   useTransactionSimulation,
   type SimulationResult,
 } from "@/hooks/useTransactionSimulation";
+import { useMultiSigSocket } from "@/hooks/useMultiSigSocket";
+import ProposalChat from "@/components/ProposalChat";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -110,6 +112,26 @@ export default function MultiSigFlow({
   const sim = useTransactionSimulation({ publicKey });
   const [showPreview, setShowPreview] = useState(false);
 
+  // ── Real-time collaboration (Issue #84) ────────────────────────────────────
+  // A stable proposalId is derived from the unsigned XDR (first 16 chars are
+  // enough to be collision-resistant for in-session ephemeral rooms).
+  const proposalId = useMemo(
+    () => (unsignedXDR ? unsignedXDR.slice(0, 16) : null),
+    [unsignedXDR],
+  );
+
+  // Connect once we have a proposal (share/collect/submit steps)
+  const socketEnabled = ["share", "collect", "submit"].includes(step);
+
+  const {
+    onlineSigners,
+    approvals: socketApprovals,
+    chatMessages,
+    isConnected,
+    sendChat,
+    sendApproval,
+  } = useMultiSigSocket(proposalId, publicKey, socketEnabled);
+
   const balance = parseFloat(xlmBalance);
   const amountNum = parseFloat(amount);
   const isValidDest = isValidStellarAddress(destination);
@@ -169,6 +191,8 @@ export default function MultiSigFlow({
       const { signedXDR, error: signError } = await signTransactionWithWallet(txToSign);
       if (signError || !signedXDR) throw new Error(signError || "Signing rejected");
       setInitiatorSignedXDR(signedXDR);
+      // Move to share step (which enables the WS socket).
+      // The approval broadcast fires via useEffect once isConnected becomes true.
       setStep("share");
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Signing failed");
@@ -176,6 +200,20 @@ export default function MultiSigFlow({
       setLoading(false);
     }
   };
+
+  // Broadcast initiator approval once the WebSocket is live on the share step.
+  // This fires once when isConnected transitions to true after the initiator signed.
+  const approvalBroadcastSentRef = useRef(false);
+  useEffect(() => {
+    if (isConnected && initiatorSignedXDR && step === "share" && !approvalBroadcastSentRef.current) {
+      approvalBroadcastSentRef.current = true;
+      sendApproval();
+    }
+    if (!initiatorSignedXDR) {
+      // Reset guard when the flow resets
+      approvalBroadcastSentRef.current = false;
+    }
+  }, [isConnected, initiatorSignedXDR, step, sendApproval]);
 
   // ── Step 3: Share URL ──────────────────────────────────────────────────────
 
@@ -313,6 +351,57 @@ export default function MultiSigFlow({
           </div>
         ))}
       </div>
+
+      {/* ── Real-time presence indicator (Issue #84) ── */}
+      {socketEnabled && (
+        <div
+          className="flex items-center justify-between mb-4 px-3 py-2 rounded-lg bg-slate-50 dark:bg-white/5 border border-slate-100 dark:border-white/10"
+          data-testid="online-signers-bar"
+        >
+          <div className="flex items-center gap-2">
+            <span
+              className={clsx(
+                "w-2 h-2 rounded-full flex-shrink-0",
+                isConnected ? "bg-green-500 animate-pulse" : "bg-slate-400",
+              )}
+            />
+            <span className="text-xs text-slate-600 dark:text-slate-400">
+              {isConnected ? (
+                <>
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                    {onlineSigners.length}
+                  </span>{" "}
+                  signer{onlineSigners.length !== 1 ? "s" : ""} online
+                </>
+              ) : (
+                "Connecting…"
+              )}
+            </span>
+          </div>
+
+          {/* Per-signer status dots */}
+          <div className="flex items-center gap-1.5" data-testid="signer-status-dots">
+            {onlineSigners.map((k) => {
+              const hasSigned = k in socketApprovals;
+              return (
+                <div
+                  key={k}
+                  title={`${k} — ${hasSigned ? "Signed ✓" : "Pending"}`}
+                  className={clsx(
+                    "w-5 h-5 rounded-full text-[9px] font-bold flex items-center justify-center border-2",
+                    hasSigned
+                      ? "bg-green-500/20 border-green-500 text-green-700 dark:text-green-400"
+                      : "bg-amber-500/10 border-amber-400 text-amber-600 dark:text-amber-400",
+                  )}
+                  data-testid={`signer-dot-${k}`}
+                >
+                  {hasSigned ? "✓" : "…"}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* ── Step: Build ── */}
       {step === "build" && (
@@ -512,6 +601,17 @@ export default function MultiSigFlow({
             </button>
           )}
         </div>
+      )}
+
+      {/* ── ProposalChat sidebar (share, collect, submit steps) ── */}
+      {socketEnabled && (
+        <ProposalChat
+          messages={chatMessages}
+          publicKey={publicKey}
+          isConnected={isConnected}
+          onSend={sendChat}
+          className="mt-4"
+        />
       )}
 
       {/* ── Step: Submit ── */}

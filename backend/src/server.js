@@ -67,6 +67,7 @@ const { initRedis, closeRedis } = require("./services/cacheService");
 const {
   closeAll: closeBalanceStreams,
 } = require("./services/balanceStreamService");
+const multiSigSocketService = require("./services/multiSigSocketService");
 const { zodErrorHandler } = require("./validation/middleware");
 const traceContextMiddleware = require("./middleware/tracing");
 
@@ -418,6 +419,10 @@ if (require.main === module) {
   🌐 Network: ${process.env.STELLAR_NETWORK || "testnet"}
   `);
     });
+
+    // Attach the multi-sig collaborative WebSocket server (Issue #84).
+    // It shares the same port as the REST API via the HTTP upgrade mechanism.
+    multiSigSocketService.attach(server);
 
     startTurretsServer();
     eventIndexer.start();
