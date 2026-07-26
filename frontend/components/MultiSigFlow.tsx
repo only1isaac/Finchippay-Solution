@@ -17,11 +17,20 @@
  *  6. Submit — once the threshold is met the combined XDR is submitted to
  *              Stellar Horizon.
  *
+ * Real-time collaborative features (Issue #84):
+ *  - WebSocket connection to the backend /ws/multi-sig endpoint via
+ *    useMultiSigWebSocket.
+ *  - Live signer status indicators (Signed / Pending / Online) visible from
+ *    the "Collect" step onward.
+ *  - "N signers online" banner.
+ *  - ProposalChat sidebar visible whenever a proposalId exists.
+ *  - Auto-scroll to latest approval/chat event is handled by ProposalChat.
+ *
  * Stellar multi-sig reference:
  *  https://developers.stellar.org/docs/learn/encyclopedia/security/signatures-multisig
  */
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { Transaction } from "@stellar/stellar-sdk";
 import clsx from "clsx";
 import {
@@ -37,6 +46,8 @@ import {
   useTransactionSimulation,
   type SimulationResult,
 } from "@/hooks/useTransactionSimulation";
+import { useMultiSigWebSocket } from "@/hooks/useMultiSigWebSocket";
+import ProposalChat from "@/components/ProposalChat";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -76,6 +87,16 @@ function extractHints(signedXDRs: string[]): string[] {
   return hints;
 }
 
+/**
+ * Derive a stable, deterministic proposal room ID from the unsigned XDR.
+ * We just use the first 16 chars of the XDR — good enough to identify a
+ * unique unsigned transaction within the session without any hashing dependency.
+ */
+function deriveProposalId(xdr: string | null): string | null {
+  if (!xdr) return null;
+  return `prop-${xdr.slice(0, 16)}`;
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 
 export default function MultiSigFlow({
@@ -109,6 +130,18 @@ export default function MultiSigFlow({
   // Transaction simulation
   const sim = useTransactionSimulation({ publicKey });
   const [showPreview, setShowPreview] = useState(false);
+
+  // Real-time collaboration (Issue #84)
+  // proposalId is derived from the unsigned XDR once the transaction is built.
+  const proposalId = deriveProposalId(unsignedXDR);
+  const {
+    connectionStatus,
+    onlineSigners,
+    chatMessages,
+    approvalState,
+    sendChat,
+    sendApproved,
+  } = useMultiSigWebSocket(proposalId, publicKey);
 
   const balance = parseFloat(xlmBalance);
   const amountNum = parseFloat(amount);
@@ -169,6 +202,8 @@ export default function MultiSigFlow({
       const { signedXDR, error: signError } = await signTransactionWithWallet(txToSign);
       if (signError || !signedXDR) throw new Error(signError || "Signing rejected");
       setInitiatorSignedXDR(signedXDR);
+      // Broadcast to all connected signers that the initiator has signed.
+      sendApproved();
       setStep("share");
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Signing failed");
@@ -264,7 +299,9 @@ export default function MultiSigFlow({
   // ── Render ─────────────────────────────────────────────────────────────────
 
   return (
-    <div className="card animate-fade-in border-stellar-400/20">
+    <div className={clsx("flex gap-4 items-start", proposalId && "lg:flex-row flex-col")}>
+      {/* ── Main flow card ── */}
+      <div className="card animate-fade-in border-stellar-400/20 flex-1 min-w-0">
       <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white mb-1 flex items-center gap-2">
         <MultiSigIcon className="w-5 h-5 text-stellar-700 dark:text-stellar-400" />
         Multi-Signature Payment
@@ -277,6 +314,19 @@ export default function MultiSigFlow({
           </span>
         )}
       </p>
+
+      {/* ── Online presence banner (visible once a proposal room exists) ── */}
+      {proposalId && onlineSigners.length > 0 && (
+        <div className="flex items-center gap-2 mb-4 px-3 py-1.5 rounded-lg bg-stellar-900/30 border border-stellar-400/20 text-xs text-stellar-300">
+          <span className="w-2 h-2 rounded-full bg-green-400 animate-pulse flex-shrink-0" />
+          <span>
+            {onlineSigners.length} signer{onlineSigners.length !== 1 ? "s" : ""} online
+          </span>
+          <span className="ml-auto text-stellar-400/60">
+            {connectionStatus === "connected" ? "Live" : connectionStatus}
+          </span>
+        </div>
+      )}
 
       {/* Step indicator */}
       <div className="flex items-center mb-6 overflow-x-auto pb-1 rtl:flex-row-reverse">
@@ -459,6 +509,33 @@ export default function MultiSigFlow({
             )}
           </div>
 
+          {/* ── Live signer status (real-time via WebSocket) ── */}
+          {onlineSigners.length > 0 && (
+            <div className="rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/10 p-3">
+              <p className="text-xs text-slate-500 font-medium uppercase tracking-wider mb-2 flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-green-400 animate-pulse" />
+                Live Signer Status
+              </p>
+              <div className="space-y-1.5" role="list" aria-label="Signer statuses">
+                {onlineSigners.map((signer) => (
+                  <div key={signer.publicKey} role="listitem" className="flex items-center justify-between">
+                    <span className="text-xs font-mono text-slate-600 dark:text-slate-400">
+                      {signer.publicKey === publicKey ? "You" : `${signer.publicKey.slice(0, 5)}…${signer.publicKey.slice(-4)}`}
+                    </span>
+                    <span className={clsx(
+                      "text-xs font-medium px-2 py-0.5 rounded-full",
+                      signer.status === "signed"
+                        ? "bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400"
+                        : "bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400"
+                    )}>
+                      {signer.status === "signed" ? "✅ Signed" : "⏳ Pending"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Signature hints */}
           {allSignedXDRs.length > 0 && (
             <div className="rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/10 p-3 space-y-1">
@@ -584,6 +661,20 @@ export default function MultiSigFlow({
         title="Multi-Sig Transaction Preview"
         description="Review the simulated effects of this multi-signature payment before signing."
       />
+      </div>
+
+      {/* ── ProposalChat sidebar (visible once a proposal room exists) ── */}
+      {proposalId && (
+        <div className="lg:w-72 w-full lg:h-[520px] h-64 flex-shrink-0">
+          <ProposalChat
+            publicKey={publicKey}
+            messages={chatMessages}
+            onlineSigners={onlineSigners}
+            connectionStatus={connectionStatus}
+            onSendMessage={sendChat}
+          />
+        </div>
+      )}
     </div>
   );
 }

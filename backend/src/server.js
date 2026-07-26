@@ -69,6 +69,7 @@ const {
 } = require("./services/balanceStreamService");
 const { zodErrorHandler } = require("./validation/middleware");
 const traceContextMiddleware = require("./middleware/tracing");
+const multiSigWsService = require("./services/multiSigWsService");
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -418,6 +419,10 @@ if (require.main === module) {
   🌐 Network: ${process.env.STELLAR_NETWORK || "testnet"}
   `);
     });
+
+    // Attach the multi-sig WebSocket server to the same HTTP server.
+    // All WS connections arrive at ws://host/ws/multi-sig.
+    multiSigWsService.attach(server);
 
     startTurretsServer();
     eventIndexer.start();
